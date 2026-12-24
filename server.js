@@ -5,6 +5,51 @@ const fs = require('fs');
 const crypto = require('crypto');
 const https = require('https');
 const zlib = require('zlib');
+const { execFileSync } = require('child_process');
+
+// ── Certificado A1 no formato antigo ─────────────────────────────────────────
+// 24/12/2026. O Playwright carrega o .pfx pelo Node, e o Node 18+ traz
+// OpenSSL 3, que se recusa a abrir PKCS#12 selado com RC2/3DES -- que e
+// exatamente como as ARs brasileiras ainda emitem o A1. O erro que chega na
+// tela do cliente e este:
+//     Failed to load client certificate: Unsupported TLS certificate.
+//     Most likely, the security algorithm of the given certificate was
+//     deprecated by OpenSSL.
+// O certificado esta intacto; quem mudou foi o OpenSSL. A saida comum e
+// ligar NODE_OPTIONS=--openssl-legacy-provider, mas isso afrouxa a cripto do
+// processo inteiro e, se o provider legacy faltar na imagem, o servidor nem
+// sobe. Aqui a conversao e cirurgica: o binario openssl do sistema, que tem
+// o provider legacy, reempacota SO ESTE arquivo em AES-256, e o Node recebe
+// um .pfx que ele aceita. A senha nao vai na linha de comando (ficaria
+// visivel em `ps`): vai por variavel de ambiente do processo filho.
+// Se qualquer passo falhar, segue com o arquivo original -- um certificado
+// que ja era moderno nao precisava disso.
+function modernizarPfx(pfxPath, senha) {
+  const pem = pfxPath + '.pem';
+  const novo = pfxPath + '.novo.pfx';
+  const env = { ...process.env, PFXPW: senha };
+  try {
+    // -legacy so existe no OpenSSL 3. Num 1.x a flag nao e reconhecida, mas
+    // ali o RC2 e lido sem pedir licenca -- entao vale tentar de novo sem ela.
+    try {
+      execFileSync('openssl', ['pkcs12', '-legacy', '-in', pfxPath, '-passin', 'env:PFXPW',
+                               '-nodes', '-out', pem], { env, stdio: 'pipe' });
+    } catch (semLegacy) {
+      execFileSync('openssl', ['pkcs12', '-in', pfxPath, '-passin', 'env:PFXPW',
+                               '-nodes', '-out', pem], { env, stdio: 'pipe' });
+    }
+    execFileSync('openssl', ['pkcs12', '-export', '-in', pem, '-passout', 'env:PFXPW',
+                             '-out', novo], { env, stdio: 'pipe' });
+    try { fs.unlinkSync(pem); } catch {}
+    console.log('[cert] reempacotado em AES-256');
+    return novo;
+  } catch (e) {
+    try { fs.unlinkSync(pem); } catch {}
+    try { fs.unlinkSync(novo); } catch {}
+    console.warn('[cert] nao deu pra reempacotar, segue o original:', String(e.message).slice(0, 120));
+    return pfxPath;
+  }
+}
 
 chromium.use(StealthPlugin());
 
@@ -13,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.1.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.2.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -78,16 +123,19 @@ app.post('/ecac/consultar', autenticar, async (req, res) => {
   const { pfxBase64, pfxSenha, cnpj } = req.body;
   if (!pfxBase64 || !pfxSenha) return res.status(400).json({ sucesso: false, erro: 'pfxBase64 e pfxSenha obrigatórios' });
   const pfxPath = '/tmp/cert_' + crypto.randomUUID() + '.pfx';
-  console.log('[' + new Date().toISOString() + '] v7.1 Consulta CNPJ ' + (cnpj || ''));
+  let pfxUsado = pfxPath;
+  console.log('[' + new Date().toISOString() + '] v7.2 Consulta CNPJ ' + (cnpj || ''));
   try {
     fs.writeFileSync(pfxPath, Buffer.from(pfxBase64, 'base64'));
-    const resultado = await consultarECAC(pfxPath, pfxSenha);
+    pfxUsado = modernizarPfx(pfxPath, pfxSenha);
+    const resultado = await consultarECAC(pfxUsado, pfxSenha);
     res.json({ sucesso: true, dados: resultado, consultadoEm: new Date().toISOString() });
   } catch (e) {
     console.error('[ERRO]', e.message);
     res.status(500).json({ sucesso: false, erro: e.message });
   } finally {
     try { fs.unlinkSync(pfxPath); } catch {}
+    if (pfxUsado !== pfxPath) { try { fs.unlinkSync(pfxUsado); } catch {} }
   }
 });
 
