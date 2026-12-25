@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.7.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.8.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -237,6 +237,7 @@ async function consultarECAC(pfxPath, senha) {
     });
 
     const page = await context.newPage();
+    let diagX509 = null;
 
     // O CAMINHO CURTO E POR CAUSA DO RELOGIO. A edge function que chama
     // este scraper e cortada em volta de 150 s e devolve HTTP 546 -- foi
@@ -286,13 +287,24 @@ async function consultarECAC(pfxPath, senha) {
       // digital nao encontrado" direto, sem passar pela tela de CPF. A
       // sessao OAuth ja esta nos cookies, entao da pra entrar por ali.
       // Se nao der, cai no caminho antigo e o diagnostico conta o que houve.
+      // O QUE A PORTA DO CERTIFICADO RESPONDEU FICA REGISTRADO. Na 7.7.0
+      // a consulta rodou inteira pela primeira vez e terminou na tela de
+      // CPF do gov.br, com o hCaptcha reclamando -- o que nao diz se o
+      // x509 foi tentado e recusou o certificado, ou se nem chegou a
+      // pedi-lo. Sao coisas diferentes: a primeira tem conserto deste
+      // lado, a segunda nao. Entao o que aparecer nessa pagina volta na
+      // resposta, do mesmo jeito que o diagnostico final.
       try {
         console.log('[auth] tentando o x509 antes da tela de CPF');
         await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 20000 });
         await page.waitForTimeout(3000);
         console.log('[auth] apos x509: ' + page.url().slice(0, 80));
+        let txtX = '';
+        try { txtX = ((await page.locator('body').textContent()) || '').replace(/\s+/g, ' ').trim(); } catch (e2) {}
+        diagX509 = { url: page.url(), trecho: txtX.slice(0, 400) };
       } catch (e) {
         console.log('[auth] x509 falhou: ' + (e && e.message ? e.message : String(e)));
+        diagX509 = { url: page.url(), erro: (e && e.message ? e.message : String(e)).slice(0, 200) };
       }
 
       let foiPeloBotao = page.url().indexOf('cav.receita.fazenda.gov.br') >= 0;
@@ -344,6 +356,7 @@ async function consultarECAC(pfxPath, senha) {
       temCaptcha: textoFinal.toLowerCase().indexOf('captcha') >= 0,
       pedeCpf: /informe seu cpf|digite seu cpf|seu cpf/i.test(textoFinal),
       trechoTela: textoFinal.slice(0, 600),
+      x509: diagX509,
     };
     console.log('[auth] diagnostico ' + JSON.stringify({ url: urlFinal, cert: diagnostico.certificadoRecusado, captcha: diagnostico.temCaptcha, cpf: diagnostico.pedeCpf }));
 
