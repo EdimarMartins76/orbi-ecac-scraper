@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.3.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.4.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -256,7 +256,26 @@ async function consultarECAC(pfxPath, senha) {
 
     const urlFinal = page.url();
     const autenticado = urlFinal.includes('cav.receita.fazenda.gov.br') && !urlFinal.includes('login') && !urlFinal.includes('Error');
-    return await extrairDados(context, autenticado);
+
+    // O DIAGNOSTICO VAI NA RESPOSTA, NAO SO NO LOG. Enquanto "por que nao
+    // autenticou" vivia apenas no console do Render, quem olhava pelo Orbi
+    // via um "Autenticacao pendente" mudo e nao tinha como saber se o
+    // problema era certificado, captcha, layout ou tempo. Agora volta junto.
+    let textoFinal = '';
+    try { textoFinal = ((await page.locator('body').textContent()) || '').replace(/\s+/g, ' ').trim(); } catch (e) {}
+    const diagnostico = {
+      urlFinal,
+      tituloFinal: await page.title().catch(function () { return ''; }),
+      certificadoRecusado: textoFinal.indexOf('Certificado digital') >= 0 && textoFinal.indexOf('encontrado') >= 0,
+      temCaptcha: textoFinal.toLowerCase().indexOf('captcha') >= 0,
+      pedeCpf: /informe seu cpf|digite seu cpf|seu cpf/i.test(textoFinal),
+      trechoTela: textoFinal.slice(0, 600),
+    };
+    console.log('[auth] diagnostico ' + JSON.stringify({ url: urlFinal, cert: diagnostico.certificadoRecusado, captcha: diagnostico.temCaptcha, cpf: diagnostico.pedeCpf }));
+
+    const dados = await extrairDados(context, autenticado);
+    dados.diagnosticoAuth = diagnostico;
+    return dados;
   } finally {
     await browser.close();
   }
