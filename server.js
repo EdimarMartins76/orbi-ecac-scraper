@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.4.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.5.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -225,8 +225,29 @@ async function consultarECAC(pfxPath, senha) {
 
     if (page.url().includes('acesso.gov.br')) {
       await page.waitForTimeout(5000);
-      let foiPeloBotao = false;
-      for (const sel of ['text=Certificado Digital', 'button:has-text("Certificado")', 'a:has-text("Certificado")']) {
+
+      // O X509 VEM PRIMEIRO, E A RAZAO E CONCRETA. Em 25/12/2026 o
+      // diagnostico mostrou onde o robo morria: na PRIMEIRA tela do gov.br,
+      // a que pede o numero do CPF, com "Nao foi possivel validar o
+      // hCaptcha. Tente novamente. (FERL0010000)". O certificado nunca foi
+      // recusado -- nunca chegou a ser pedido, porque o captcha fica antes.
+      // Aqui nao se mexe no captcha. O que se faz e usar a porta que nao
+      // tem captcha: o login por certificado do gov.br tem endereco proprio
+      // e, aberto na mao sem certificado instalado, responde "Certificado
+      // digital nao encontrado" direto, sem passar pela tela de CPF. A
+      // sessao OAuth ja esta nos cookies, entao da pra entrar por ali.
+      // Se nao der, cai no caminho antigo e o diagnostico conta o que houve.
+      try {
+        console.log('[auth] tentando o x509 antes da tela de CPF');
+        await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 30000 });
+        await page.waitForTimeout(5000);
+        console.log('[auth] apos x509: ' + page.url().slice(0, 80));
+      } catch (e) {
+        console.log('[auth] x509 falhou: ' + (e && e.message ? e.message : String(e)));
+      }
+
+      let foiPeloBotao = page.url().indexOf('cav.receita.fazenda.gov.br') >= 0;
+      if (!foiPeloBotao) for (const sel of ['text=Certificado Digital', 'button:has-text("Certificado")', 'a:has-text("Certificado")']) {
         try {
           const el = page.locator(sel).first();
           if (await el.isVisible({ timeout: 3000 })) { await el.click(); foiPeloBotao = true; break; }
