@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.5.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.6.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -179,30 +179,19 @@ async function consultarECAC(pfxPath, senha) {
     });
 
     const page = await context.newPage();
-    await page.goto('https://www.gov.br/receitafederal/pt-br/canais_atendimento/atendimento-virtual/acesso-govbr', { waitUntil: 'load', timeout: 30000 });
-    await page.waitForTimeout(3000);
 
-    const links = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('a[href]')).map(a => ({ txt: a.textContent?.trim().substring(0, 60), href: a.href })).filter(l => l.txt)
-    );
-
-    const certLinks = links.filter(l =>
-      l.href.includes('sso.acesso.gov.br') || l.href.includes('acesso.gov.br/authorize') ||
-      (l.href.includes('acesso.gov.br') && !l.href.includes('www.gov.br')) ||
-      l.txt.toLowerCase().includes('certificado digital')
-    );
-
-    if (certLinks.length > 0) {
-      await page.goto(certLinks[0].href, { waitUntil: 'load', timeout: 30000 });
-    } else {
-      try { await page.locator('text=Certificado Digital').first().click(); await page.waitForTimeout(3000); } catch {}
-    }
-
-    if (!oauthUrl && page.url().includes('acesso.gov.br')) oauthUrl = page.url();
+    // O CAMINHO CURTO E POR CAUSA DO RELOGIO. A edge function que chama
+    // este scraper e cortada em volta de 150 s e devolve HTTP 546 -- foi
+    // o que aconteceu no primeiro teste da 7.5.0, que nem chegou a gravar
+    // resultado. O percurso antigo abria tres paginas so pra descobrir o
+    // endereco do login (pagina da Receita -> link do certificado ->
+    // oauth), e cada uma podia custar 30 s de timeout sozinha. A tela de
+    // login do e-CAC ja redireciona pro gov.br por conta propria, entao
+    // uma pagina basta e sobra tempo pro que interessa.
 
     if (!oauthUrl) {
-      await page.goto('https://cav.receita.fazenda.gov.br/autenticacao/login', { waitUntil: 'load', timeout: 45000 });
-      await page.waitForTimeout(12000);
+      await page.goto('https://cav.receita.fazenda.gov.br/autenticacao/login', { waitUntil: 'load', timeout: 25000 });
+      await page.waitForTimeout(4000);
       for (const sel of ['button', '[role="button"]']) {
         try {
           const btns = await page.locator(sel).all();
@@ -220,11 +209,13 @@ async function consultarECAC(pfxPath, senha) {
       oauthUrl = 'https://sso.acesso.gov.br/authorize?response_type=code&client_id=cav.receita.fazenda.gov.br&scope=openid+profile+email+govbr_confiabilidades&redirect_uri=https%3A%2F%2Fcav.receita.fazenda.gov.br%2Fautenticacao%2Fcallback%2Fgovbr&nonce=' + nonce + '&state=' + state;
     }
 
-    await page.goto(oauthUrl, { waitUntil: 'load', timeout: 30000 });
-    await page.waitForTimeout(3000);
+    if (!page.url().includes('acesso.gov.br')) {
+      await page.goto(oauthUrl, { waitUntil: 'load', timeout: 20000 });
+      await page.waitForTimeout(2000);
+    }
 
     if (page.url().includes('acesso.gov.br')) {
-      await page.waitForTimeout(5000);
+      await page.waitForTimeout(2000);
 
       // O X509 VEM PRIMEIRO, E A RAZAO E CONCRETA. Em 25/12/2026 o
       // diagnostico mostrou onde o robo morria: na PRIMEIRA tela do gov.br,
@@ -239,8 +230,8 @@ async function consultarECAC(pfxPath, senha) {
       // Se nao der, cai no caminho antigo e o diagnostico conta o que houve.
       try {
         console.log('[auth] tentando o x509 antes da tela de CPF');
-        await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 30000 });
-        await page.waitForTimeout(5000);
+        await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 20000 });
+        await page.waitForTimeout(3000);
         console.log('[auth] apos x509: ' + page.url().slice(0, 80));
       } catch (e) {
         console.log('[auth] x509 falhou: ' + (e && e.message ? e.message : String(e)));
@@ -250,7 +241,7 @@ async function consultarECAC(pfxPath, senha) {
       if (!foiPeloBotao) for (const sel of ['text=Certificado Digital', 'button:has-text("Certificado")', 'a:has-text("Certificado")']) {
         try {
           const el = page.locator(sel).first();
-          if (await el.isVisible({ timeout: 3000 })) { await el.click(); foiPeloBotao = true; break; }
+          if (await el.isVisible({ timeout: 2000 })) { await el.click(); foiPeloBotao = true; break; }
         } catch {}
       }
       // Nao depender do botao. A tela do gov.br muda de layout sem aviso, e
@@ -259,10 +250,11 @@ async function consultarECAC(pfxPath, senha) {
       // certificado tem endereco proprio e a sessao OAuth ja esta nos
       // cookies, entao da pra ir direto.
       if (!foiPeloBotao) {
-        console.log('[auth] botao de certificado nao encontrado; indo direto ao x509');
-        try { await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 30000 }); } catch (e) {}
+        // Nao repetir a ida ao x509: ela ja aconteceu dez linhas acima.
+        // Era uma segunda viagem de ate 30 s que nao mudava nada.
+        console.log('[auth] botao de certificado nao encontrado; o x509 ja foi tentado');
       }
-      await page.waitForTimeout(3000);
+      await page.waitForTimeout(2000);
       // Esta e a resposta do gov.br quando o handshake nao apresentou
       // certificado. Dizer isso por extenso vale mais do que um
       // autenticado=false mudo: aponta o problema em uma linha de log.
@@ -272,7 +264,10 @@ async function consultarECAC(pfxPath, senha) {
           console.log('[auth] gov.br NAO recebeu o certificado no handshake (x509 recusou)');
         }
       } catch (e) {}
-      try { await page.waitForURL(/cav\.receita\.fazenda\.gov\.br(?!.*login)/, { timeout: 90000 }); } catch {}
+      // 15 s, nao 90. Se o x509 funcionou, o redirecionamento vem em
+      // segundos; se nao funcionou, esperar um minuto e meio parado na
+      // mesma tela so queima o tempo que a edge function tem pra viver.
+      try { await page.waitForURL(/cav\.receita\.fazenda\.gov\.br(?!.*login)/, { timeout: 15000 }); } catch {}
     }
 
     const urlFinal = page.url();
