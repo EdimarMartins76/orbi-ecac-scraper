@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.6.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.7.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -119,23 +119,81 @@ app.post('/nfe/distribuicao-dfe', autenticar, async (req, res) => {
 });
 
 // ── e-CAC ────────────────────────────────────────────────────────────────────
+// A CONSULTA NAO CABE NUMA RESPOSTA HTTP, E ISSO AGORA ESTA MEDIDO. Quem
+// chama este scraper e uma edge function do Supabase que morre em 150 s
+// exatos -- HTTP 546, WORKER_RESOURCE_LIMIT, cronometrado em 25/12/2026 --
+// e a consulta do e-CAC passa disso sozinha: so chegar ao fim do login no
+// gov.br leva perto de um minuto e meio, e se ele der certo ainda vem
+// quatro paginas do e-CAC pra ler. Cortar timeout nao resolve, adia: ja
+// cortei de 90 s pra 15 s e o teto continuou sendo atingido.
+//
+// Entao o trabalho sai de dentro da resposta. Com 'assincrono: true' a
+// chamada volta em segundos com um protocolo, a consulta segue rodando
+// aqui, e quem pediu volta buscar em /ecac/tarefa/<protocolo>. Nenhum dos
+// dois lados fica esperando o relogio do outro.
+const tarefas = new Map();
+
+function limparTarefasVelhas() {
+  const limite = Date.now() - 30 * 60 * 1000;
+  for (const [id, t] of tarefas) if (t.inicio < limite) tarefas.delete(id);
+}
+
+app.get('/ecac/tarefa/:id', autenticar, (req, res) => {
+  const t = tarefas.get(req.params.id);
+  if (!t) return res.status(404).json({ sucesso: false, erro: 'Protocolo desconhecido ou expirado' });
+  res.json({
+    sucesso: t.estado !== 'erro',
+    estado: t.estado,
+    segundos: Math.round(((t.fim || Date.now()) - t.inicio) / 1000),
+    dados: t.dados || null,
+    erro: t.erro || null,
+    consultadoEm: t.consultadoEm || null,
+  });
+});
+
 app.post('/ecac/consultar', autenticar, async (req, res) => {
-  const { pfxBase64, pfxSenha, cnpj } = req.body;
-  if (!pfxBase64 || !pfxSenha) return res.status(400).json({ sucesso: false, erro: 'pfxBase64 e pfxSenha obrigatórios' });
+  const { pfxBase64, pfxSenha, cnpj, assincrono } = req.body;
+  if (!pfxBase64 || !pfxSenha) return res.status(400).json({ sucesso: false, erro: 'pfxBase64 e pfxSenha obrigatorios' });
   const pfxPath = '/tmp/cert_' + crypto.randomUUID() + '.pfx';
   let pfxUsado = pfxPath;
-  console.log('[' + new Date().toISOString() + '] v7.2 Consulta CNPJ ' + (cnpj || ''));
+  console.log('[' + new Date().toISOString() + '] v7.7 Consulta CNPJ ' + (cnpj || '') + (assincrono ? ' (assincrona)' : ''));
+
+  const trabalho = async () => {
+    try {
+      fs.writeFileSync(pfxPath, Buffer.from(pfxBase64, 'base64'));
+      pfxUsado = modernizarPfx(pfxPath, pfxSenha);
+      return await consultarECAC(pfxUsado, pfxSenha);
+    } finally {
+      try { fs.unlinkSync(pfxPath); } catch {}
+      if (pfxUsado !== pfxPath) { try { fs.unlinkSync(pfxUsado); } catch {} }
+    }
+  };
+
+  if (assincrono) {
+    limparTarefasVelhas();
+    const id = crypto.randomUUID();
+    const inicio = Date.now();
+    tarefas.set(id, { estado: 'rodando', inicio: inicio });
+    res.status(202).json({ sucesso: true, estado: 'rodando', protocolo: id });
+    trabalho().then(
+      function (dados) {
+        tarefas.set(id, { estado: 'pronto', inicio: inicio, fim: Date.now(), dados: dados, consultadoEm: new Date().toISOString() });
+        console.log('[tarefa] pronta em ' + Math.round((Date.now() - inicio) / 1000) + 's');
+      },
+      function (e) {
+        console.error('[ERRO]', e.message);
+        tarefas.set(id, { estado: 'erro', inicio: inicio, fim: Date.now(), erro: e.message });
+      }
+    );
+    return;
+  }
+
   try {
-    fs.writeFileSync(pfxPath, Buffer.from(pfxBase64, 'base64'));
-    pfxUsado = modernizarPfx(pfxPath, pfxSenha);
-    const resultado = await consultarECAC(pfxUsado, pfxSenha);
+    const resultado = await trabalho();
     res.json({ sucesso: true, dados: resultado, consultadoEm: new Date().toISOString() });
   } catch (e) {
     console.error('[ERRO]', e.message);
     res.status(500).json({ sucesso: false, erro: e.message });
-  } finally {
-    try { fs.unlinkSync(pfxPath); } catch {}
-    if (pfxUsado !== pfxPath) { try { fs.unlinkSync(pfxUsado); } catch {} }
   }
 });
 
