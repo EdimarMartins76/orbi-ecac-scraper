@@ -58,7 +58,7 @@ app.use(express.json({ limit: '50mb' }));
 const API_KEY = process.env.API_KEY;
 
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', versao: '7.2.0', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', versao: '7.3.0', timestamp: new Date().toISOString() });
 });
 
 function autenticar(req, res, next) {
@@ -147,7 +147,20 @@ async function consultarECAC(pfxPath, senha) {
   try {
     const context = await browser.newContext({
       ignoreHTTPSErrors: true,
+      // O ORIGIN QUE FALTAVA ERA O QUE IMPORTA. O gov.br nao pede o
+      // certificado em acesso.gov.br nem em sso.acesso.gov.br: ele manda o
+      // navegador para certificado.sso.acesso.gov.br, e o handshake mTLS
+      // acontece LA. Como esse host nao estava nesta lista, o Playwright
+      // nao oferecia certificado nenhum, o gov.br respondia "Certificado
+      // digital nao encontrado" e o scraper terminava com autenticado=false
+      // -- que chegava na tela como "Autenticacao pendente" e, pior, como
+      // "situacao regular", porque silencio era lido como ausencia de
+      // divida. Conferido em 25/12/2026 abrindo o endereco na mao: ele
+      // existe, responde, e pede o certificado.
+      // O Playwright casa origin por igualdade exata, sem curinga, entao
+      // cada host vai escrito por extenso.
       clientCertificates: [
+        { origin: 'https://certificado.sso.acesso.gov.br', pfxPath, passphrase: senha },
         { origin: 'https://acesso.gov.br', pfxPath, passphrase: senha },
         { origin: 'https://sso.acesso.gov.br', pfxPath, passphrase: senha },
         { origin: 'https://cav.receita.fazenda.gov.br', pfxPath, passphrase: senha },
@@ -212,12 +225,32 @@ async function consultarECAC(pfxPath, senha) {
 
     if (page.url().includes('acesso.gov.br')) {
       await page.waitForTimeout(5000);
+      let foiPeloBotao = false;
       for (const sel of ['text=Certificado Digital', 'button:has-text("Certificado")', 'a:has-text("Certificado")']) {
         try {
           const el = page.locator(sel).first();
-          if (await el.isVisible({ timeout: 3000 })) { await el.click(); break; }
+          if (await el.isVisible({ timeout: 3000 })) { await el.click(); foiPeloBotao = true; break; }
         } catch {}
       }
+      // Nao depender do botao. A tela do gov.br muda de layout sem aviso, e
+      // quando o botao nao e encontrado o scraper antigo simplesmente ficava
+      // parado no login ate o timeout, sem dizer por que. O caminho do
+      // certificado tem endereco proprio e a sessao OAuth ja esta nos
+      // cookies, entao da pra ir direto.
+      if (!foiPeloBotao) {
+        console.log('[auth] botao de certificado nao encontrado; indo direto ao x509');
+        try { await page.goto('https://certificado.sso.acesso.gov.br/login', { waitUntil: 'load', timeout: 30000 }); } catch (e) {}
+      }
+      await page.waitForTimeout(3000);
+      // Esta e a resposta do gov.br quando o handshake nao apresentou
+      // certificado. Dizer isso por extenso vale mais do que um
+      // autenticado=false mudo: aponta o problema em uma linha de log.
+      try {
+        const corpo = ((await page.locator('body').textContent()) || '');
+        if (corpo.indexOf('Certificado digital') >= 0 && corpo.indexOf('encontrado') >= 0) {
+          console.log('[auth] gov.br NAO recebeu o certificado no handshake (x509 recusou)');
+        }
+      } catch (e) {}
       try { await page.waitForURL(/cav\.receita\.fazenda\.gov\.br(?!.*login)/, { timeout: 90000 }); } catch {}
     }
 
